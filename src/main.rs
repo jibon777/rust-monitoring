@@ -1,60 +1,12 @@
 #![allow(non_snake_case)]
 
 use dioxus::prelude::*;
-use serde::{Deserialize, Serialize};
 
-// ============================================================================
-// Data Structures
-// ============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+mod alerts;
+mod models;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct SystemMetrics {
-    pub hostname: String,
-    pub os_name: String,
-    pub kernel_version: String,
-    pub uptime_secs: u64,
-    pub cpu: CpuMetrics,
-    pub memory: MemoryMetrics,
-    pub network: NetworkMetrics,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct CpuMetrics {
-    pub name: String,
-    pub core_count: usize,
-    pub total_usage: f32,
-    pub per_core_usage: Vec<f32>,
-    pub frequency_mhz: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct MemoryMetrics {
-    pub total_bytes: u64,
-    pub used_bytes: u64,
-    pub available_bytes: u64,
-    pub usage_percent: f32,
-    pub swap_total_bytes: u64,
-    pub swap_used_bytes: u64,
-    pub swap_usage_percent: f32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct NetworkMetrics {
-    pub rx_bytes_per_sec: u64,
-    pub tx_bytes_per_sec: u64,
-    pub total_rx_bytes: u64,
-    pub total_tx_bytes: u64,
-    pub interfaces: Vec<NetworkInterface>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct NetworkInterface {
-    pub name: String,
-    pub rx_bytes_per_sec: u64,
-    pub tx_bytes_per_sec: u64,
-    pub total_rx_bytes: u64,
-    pub total_tx_bytes: u64,
-}
+use models::*;
 
 // ============================================================================
 // Server Functions — only the body runs on the server (native target)
@@ -62,8 +14,8 @@ pub struct NetworkInterface {
 
 #[server]
 async fn get_system_metrics() -> Result<SystemMetrics, ServerFnError> {
-    use sysinfo::{Networks, System};
     use std::time::Duration;
+    use sysinfo::{Networks, System};
 
     // Refresh networks and CPU
     let mut networks = Networks::new_with_refreshed_list();
@@ -144,7 +96,8 @@ async fn get_system_metrics() -> Result<SystemMetrics, ServerFnError> {
         match (a_lo, b_lo) {
             (true, false) => std::cmp::Ordering::Greater,
             (false, true) => std::cmp::Ordering::Less,
-            _ => (b.rx_bytes_per_sec + b.tx_bytes_per_sec).cmp(&(a.rx_bytes_per_sec + a.tx_bytes_per_sec)),
+            _ => (b.rx_bytes_per_sec + b.tx_bytes_per_sec)
+                .cmp(&(a.rx_bytes_per_sec + a.tx_bytes_per_sec)),
         }
     });
 
@@ -156,6 +109,8 @@ async fn get_system_metrics() -> Result<SystemMetrics, ServerFnError> {
         interfaces,
     };
 
+    let alerts_state = alerts::get_dashboard_state(false).await;
+
     Ok(SystemMetrics {
         hostname: System::host_name().unwrap_or_else(|| "Unknown".into()),
         os_name: System::name().unwrap_or_else(|| "Unknown".into()),
@@ -164,7 +119,28 @@ async fn get_system_metrics() -> Result<SystemMetrics, ServerFnError> {
         cpu,
         memory,
         network,
+        alerts: alerts_state,
     })
+}
+
+#[server]
+async fn get_alert_config_state() -> Result<AlertDashboardState, ServerFnError> {
+    Ok(alerts::get_dashboard_state(true).await)
+}
+
+#[server]
+async fn save_alert_config(update: AlertConfigUpdate) -> Result<AlertDashboardState, ServerFnError> {
+    Ok(alerts::update_config(update).await)
+}
+
+#[server]
+async fn send_test_alert_rpc() -> Result<(AlertDashboardState, String), ServerFnError> {
+    Ok(alerts::send_test_alert().await)
+}
+
+#[server]
+async fn clear_alert_history_rpc() -> Result<AlertDashboardState, ServerFnError> {
+    Ok(alerts::clear_history().await)
 }
 
 // ============================================================================
@@ -172,6 +148,9 @@ async fn get_system_metrics() -> Result<SystemMetrics, ServerFnError> {
 // ============================================================================
 
 fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
+    alerts::start_alert_monitor();
+
     launch(App);
 }
 
@@ -198,6 +177,8 @@ async fn async_sleep(ms: u32) {
 fn App() -> Element {
     let mut metrics = use_signal(|| None::<SystemMetrics>);
     let mut connected = use_signal(|| true);
+    let mut offline_failures = use_signal(|| 0u32);
+    let mut alert_override = use_signal(|| None::<AlertDashboardState>);
 
     // Poll the server for fresh metrics every 2 s
     use_coroutine(move |_rx: UnboundedReceiver<()>| async move {
@@ -206,14 +187,18 @@ fn App() -> Element {
                 Ok(data) => {
                     metrics.set(Some(data));
                     connected.set(true);
+                    offline_failures.set(0);
                 }
                 Err(_) => {
                     connected.set(false);
+                    offline_failures.set(offline_failures().saturating_add(1));
                 }
             }
             async_sleep(2000).await;
         }
     });
+
+    let current_alerts = alert_override().or_else(|| metrics().map(|m| m.alerts));
 
     rsx! {
         document::Stylesheet { href: asset!("/assets/main.css") }
@@ -227,7 +212,7 @@ fn App() -> Element {
             header { class: "header",
                 div { class: "header-content",
                     h1 { "🖥️ System Monitor" }
-                    p { class: "subtitle", "Real-time resource monitoring" }
+                    p { class: "subtitle", "Real-time resource monitoring & alerting" }
                 }
                 div {
                     class: if connected() { "status-badge live" } else { "status-badge offline" },
@@ -236,16 +221,32 @@ fn App() -> Element {
                 }
             }
 
+            // ── Alert Banners (Offline + Active Metric Alerts) ──────────
+            AlertBanners {
+                connected: connected(),
+                offline_failures: offline_failures(),
+                active_alerts: current_alerts.as_ref().map(|a| a.active_alerts.clone()).unwrap_or_default(),
+            }
+
             // ── Body ────────────────────────────────────────────────────
             match metrics() {
-                Some(m) => rsx! {
-                    SystemInfoBar { metrics: m.clone() }
-                    div { class: "metrics-grid",
-                        CpuCard { cpu: m.cpu.clone() }
-                        MemoryCard { memory: m.memory.clone() }
-                    }
-                    div { class: "metrics-grid single",
-                        NetworkCard { network: m.network.clone() }
+                Some(m) => {
+                    let display_alerts = alert_override().unwrap_or_else(|| m.alerts.clone());
+                    rsx! {
+                        SystemInfoBar { metrics: m.clone() }
+                        div { class: "metrics-grid",
+                            CpuCard { cpu: m.cpu.clone() }
+                            MemoryCard { memory: m.memory.clone() }
+                        }
+                        div { class: "metrics-grid single",
+                            NetworkCard { network: m.network.clone() }
+                        }
+                        AlertsPanel {
+                            live_state: display_alerts,
+                            on_state_updated: move |new_state: AlertDashboardState| {
+                                alert_override.set(Some(new_state));
+                            }
+                        }
                     }
                 },
                 None => rsx! {
@@ -259,6 +260,578 @@ fn App() -> Element {
             // ── Footer ─────────────────────────────────────────────────
             footer { class: "footer",
                 p { "System Monitor • Built with Rust + Dioxus • Running in Docker 🐳" }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Alert Banners
+// ============================================================================
+
+#[component]
+fn AlertBanners(
+    connected: bool,
+    offline_failures: u32,
+    active_alerts: Vec<ActiveMetricAlert>,
+) -> Element {
+    if connected && active_alerts.is_empty() {
+        return rsx! {};
+    }
+
+    rsx! {
+        div { class: "alert-banners",
+            if !connected {
+                div { class: "alert-banner critical",
+                    div { class: "alert-banner-icon", "🚨" }
+                    div { class: "alert-banner-body",
+                        strong { "SERVER OFFLINE — Koneksi Terputus" }
+                        p {
+                            "Gagal mengambil metrik dari server ({offline_failures}x percobaan, ~{offline_failures * 2} detik). Mencoba menghubungkan kembali secara otomatis…"
+                        }
+                    }
+                }
+            }
+            for alert in active_alerts.iter() {
+                div {
+                    class: if alert.severity == AlertSeverity::Critical { "alert-banner critical" } else { "alert-banner warning" },
+                    div { class: "alert-banner-icon",
+                        if alert.severity == AlertSeverity::Critical { "🔴" } else { "🟠" }
+                    }
+                    div { class: "alert-banner-body",
+                        strong {
+                            "{alert.severity.label()} — {alert.metric} Usage Tinggi ({alert.current_value:.1}%)"
+                        }
+                        p {
+                            "Melewati batas {alert.threshold:.1}% sejak {alert.since}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Alerts & Webhook Panel
+// ============================================================================
+
+#[component]
+fn AlertsPanel(
+    live_state: AlertDashboardState,
+    on_state_updated: EventHandler<AlertDashboardState>,
+) -> Element {
+    let mut show_settings = use_signal(|| false);
+    let mut loading_config = use_signal(|| false);
+    let mut saving = use_signal(|| false);
+    let mut testing = use_signal(|| false);
+    let mut feedback = use_signal(|| None::<(bool, String)>);
+
+    // Form fields
+    let mut enabled = use_signal(|| true);
+    let mut check_interval = use_signal(|| "5".to_string());
+    let mut consecutive_breaches = use_signal(|| "3".to_string());
+    let mut cooldown_secs = use_signal(|| "300".to_string());
+    let mut cpu_warn = use_signal(|| "70".to_string());
+    let mut cpu_crit = use_signal(|| "90".to_string());
+    let mut mem_warn = use_signal(|| "75".to_string());
+    let mut mem_crit = use_signal(|| "90".to_string());
+    let mut notify_recovery = use_signal(|| true);
+    let mut notify_server_status = use_signal(|| true);
+
+    let mut telegram_token = use_signal(String::new);
+    let mut telegram_chat_id = use_signal(String::new);
+    let mut clear_telegram = use_signal(|| false);
+    let mut telegram_masked = use_signal(String::new);
+    let mut telegram_configured = use_signal(|| false);
+
+    let mut discord_url = use_signal(String::new);
+    let mut clear_discord = use_signal(|| false);
+    let mut discord_masked = use_signal(String::new);
+    let mut discord_configured = use_signal(|| false);
+
+    let mut slack_url = use_signal(String::new);
+    let mut clear_slack = use_signal(|| false);
+    let mut slack_masked = use_signal(String::new);
+    let mut slack_configured = use_signal(|| false);
+
+    let mut custom_url = use_signal(String::new);
+    let mut clear_custom = use_signal(|| false);
+    let mut custom_masked = use_signal(String::new);
+    let mut custom_configured = use_signal(|| false);
+
+    let mut sync_from_view = move |cfg: AlertConfigView| {
+        enabled.set(cfg.enabled);
+        check_interval.set(cfg.check_interval_secs.to_string());
+        consecutive_breaches.set(cfg.consecutive_breaches.to_string());
+        cooldown_secs.set(cfg.cooldown_secs.to_string());
+        cpu_warn.set(format!("{:.0}", cfg.cpu_warning_percent));
+        cpu_crit.set(format!("{:.0}", cfg.cpu_critical_percent));
+        mem_warn.set(format!("{:.0}", cfg.memory_warning_percent));
+        mem_crit.set(format!("{:.0}", cfg.memory_critical_percent));
+        notify_recovery.set(cfg.notify_on_recovery);
+        notify_server_status.set(cfg.notify_on_server_status);
+
+        telegram_token.set(String::new());
+        telegram_chat_id.set(cfg.telegram_chat_id);
+        clear_telegram.set(false);
+        telegram_masked.set(cfg.telegram_bot_token_masked);
+        telegram_configured.set(cfg.telegram_configured);
+
+        discord_url.set(String::new());
+        clear_discord.set(false);
+        discord_masked.set(cfg.discord_webhook_masked);
+        discord_configured.set(cfg.discord_configured);
+
+        slack_url.set(String::new());
+        clear_slack.set(false);
+        slack_masked.set(cfg.slack_webhook_masked);
+        slack_configured.set(cfg.slack_configured);
+
+        custom_url.set(String::new());
+        clear_custom.set(false);
+        custom_masked.set(cfg.custom_webhook_masked);
+        custom_configured.set(cfg.custom_webhook_configured);
+    };
+
+    let toggle_settings = move |_| {
+        let next = !show_settings();
+        show_settings.set(next);
+        if next {
+            loading_config.set(true);
+            spawn(async move {
+                match get_alert_config_state().await {
+                    Ok(state) => {
+                        if let Some(cfg) = state.config.clone() {
+                            sync_from_view(cfg);
+                        }
+                        on_state_updated.call(state);
+                    }
+                    Err(e) => {
+                        feedback.set(Some((false, format!("Gagal memuat konfigurasi: {e}"))));
+                    }
+                }
+                loading_config.set(false);
+            });
+        }
+    };
+
+    let trigger_test = move |_| {
+        if testing() {
+            return;
+        }
+        testing.set(true);
+        feedback.set(None);
+        spawn(async move {
+            match send_test_alert_rpc().await {
+                Ok((state, status)) => {
+                    let is_ok = !status.starts_with("Gagal");
+                    feedback.set(Some((is_ok, format!("Test Alert: {status}"))));
+                    on_state_updated.call(state);
+                }
+                Err(e) => {
+                    feedback.set(Some((false, format!("Gagal mengirim test alert: {e}"))));
+                }
+            }
+            testing.set(false);
+        });
+    };
+
+    let trigger_clear_history = move |_| {
+        spawn(async move {
+            if let Ok(state) = clear_alert_history_rpc().await {
+                on_state_updated.call(state);
+            }
+        });
+    };
+
+    let submit_config = move |_| {
+        if saving() {
+            return;
+        }
+        saving.set(true);
+        feedback.set(None);
+
+        let update = AlertConfigUpdate {
+            enabled: enabled(),
+            check_interval_secs: check_interval().trim().parse().unwrap_or(5),
+            consecutive_breaches: consecutive_breaches().trim().parse().unwrap_or(3),
+            cooldown_secs: cooldown_secs().trim().parse().unwrap_or(300),
+            cpu_warning_percent: cpu_warn().trim().parse().unwrap_or(70.0),
+            cpu_critical_percent: cpu_crit().trim().parse().unwrap_or(90.0),
+            memory_warning_percent: mem_warn().trim().parse().unwrap_or(75.0),
+            memory_critical_percent: mem_crit().trim().parse().unwrap_or(90.0),
+            notify_on_recovery: notify_recovery(),
+            notify_on_server_status: notify_server_status(),
+            telegram_bot_token: telegram_token(),
+            telegram_chat_id: telegram_chat_id(),
+            clear_telegram: clear_telegram(),
+            discord_webhook_url: discord_url(),
+            clear_discord: clear_discord(),
+            slack_webhook_url: slack_url(),
+            clear_slack: clear_slack(),
+            custom_webhook_url: custom_url(),
+            clear_custom: clear_custom(),
+        };
+
+        spawn(async move {
+            match save_alert_config(update).await {
+                Ok(state) => {
+                    if let Some(cfg) = state.config.clone() {
+                        sync_from_view(cfg);
+                    }
+                    feedback.set(Some((true, "Konfigurasi alert berhasil disimpan dan langsung aktif!".to_string())));
+                    on_state_updated.call(state);
+                }
+                Err(e) => {
+                    feedback.set(Some((false, format!("Gagal menyimpan konfigurasi: {e}"))));
+                }
+            }
+            saving.set(false);
+        });
+    };
+
+    rsx! {
+        div { class: "card metric-card alerts-card",
+            div { class: "card-header alerts-header",
+                div { class: "alerts-title-group",
+                    h2 { "🔔 Alerting & Webhooks" }
+                    span {
+                        class: if live_state.enabled { "badge normal" } else { "badge critical" },
+                        if live_state.enabled { "Aktif" } else { "Nonaktif" }
+                    }
+                    span {
+                        class: if live_state.any_channel_configured { "badge info-badge" } else { "badge warning" },
+                        if live_state.any_channel_configured { "Webhook Siap" } else { "Hanya Log Lokal" }
+                    }
+                }
+                div { class: "alerts-actions",
+                    button {
+                        class: "btn btn-secondary",
+                        disabled: testing(),
+                        onclick: trigger_test,
+                        if testing() { "Mengirim..." } else { "🧪 Test Alert" }
+                    }
+                    button {
+                        class: "btn btn-primary",
+                        onclick: toggle_settings,
+                        if show_settings() { "✖ Tutup Pengaturan" } else { "⚙️ Pengaturan Alert" }
+                    }
+                }
+            }
+
+            if let Some((ok, msg)) = feedback() {
+                div {
+                    class: if ok { "feedback-box ok" } else { "feedback-box err" },
+                    "{msg}"
+                }
+            }
+
+            if show_settings() {
+                div { class: "alert-settings-panel",
+                    if loading_config() {
+                        p { class: "metric-detail", "Memuat konfigurasi…" }
+                    } else {
+                        div { class: "settings-row-switches",
+                            label { class: "switch-item",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: enabled(),
+                                    onchange: move |e| enabled.set(e.checked()),
+                                }
+                                span { "Aktifkan Background Alert Monitor" }
+                            }
+                            label { class: "switch-item",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: notify_recovery(),
+                                    onchange: move |e| notify_recovery.set(e.checked()),
+                                }
+                                span { "Notifikasi Saat Pulih (Resolved)" }
+                            }
+                            label { class: "switch-item",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: notify_server_status(),
+                                    onchange: move |e| notify_server_status.set(e.checked()),
+                                }
+                                span { "Notifikasi Server Start / Stop" }
+                            }
+                        }
+
+                        h3 { class: "section-title", "Threshold Metrik & Anti-Spam" }
+                        div { class: "settings-grid",
+                            div { class: "form-field",
+                                label { "CPU Warning (%)" }
+                                input {
+                                    r#type: "number",
+                                    min: "1",
+                                    max: "100",
+                                    value: "{cpu_warn}",
+                                    oninput: move |e| cpu_warn.set(e.value()),
+                                }
+                            }
+                            div { class: "form-field",
+                                label { "CPU Critical (%)" }
+                                input {
+                                    r#type: "number",
+                                    min: "1",
+                                    max: "100",
+                                    value: "{cpu_crit}",
+                                    oninput: move |e| cpu_crit.set(e.value()),
+                                }
+                            }
+                            div { class: "form-field",
+                                label { "Memory Warning (%)" }
+                                input {
+                                    r#type: "number",
+                                    min: "1",
+                                    max: "100",
+                                    value: "{mem_warn}",
+                                    oninput: move |e| mem_warn.set(e.value()),
+                                }
+                            }
+                            div { class: "form-field",
+                                label { "Memory Critical (%)" }
+                                input {
+                                    r#type: "number",
+                                    min: "1",
+                                    max: "100",
+                                    value: "{mem_crit}",
+                                    oninput: move |e| mem_crit.set(e.value()),
+                                }
+                            }
+                            div { class: "form-field",
+                                label { "Interval Cek (detik)" }
+                                input {
+                                    r#type: "number",
+                                    min: "2",
+                                    max: "3600",
+                                    value: "{check_interval}",
+                                    oninput: move |e| check_interval.set(e.value()),
+                                }
+                            }
+                            div { class: "form-field",
+                                label { "Sampel Berturut-turut" }
+                                input {
+                                    r#type: "number",
+                                    min: "1",
+                                    max: "60",
+                                    value: "{consecutive_breaches}",
+                                    oninput: move |e| consecutive_breaches.set(e.value()),
+                                }
+                            }
+                            div { class: "form-field",
+                                label { "Cooldown Alert (detik)" }
+                                input {
+                                    r#type: "number",
+                                    min: "10",
+                                    max: "86400",
+                                    value: "{cooldown_secs}",
+                                    oninput: move |e| cooldown_secs.set(e.value()),
+                                }
+                            }
+                        }
+
+                        h3 { class: "section-title", "Channel Webhook Eksternal" }
+                        div { class: "webhook-grid",
+                            // Telegram
+                            div { class: "webhook-box",
+                                div { class: "webhook-box-head",
+                                    strong { "✈️ Telegram Bot" }
+                                    if telegram_configured() && !clear_telegram() {
+                                        div { class: "webhook-status-right",
+                                            span { class: "badge normal", "Tersimpan ({telegram_masked()})" }
+                                            button {
+                                                class: "btn-link-danger",
+                                                onclick: move |_| clear_telegram.set(true),
+                                                "Hapus"
+                                            }
+                                        }
+                                    } else if clear_telegram() {
+                                        span { class: "badge critical", "Akan dihapus saat simpan" }
+                                    }
+                                }
+                                div { class: "webhook-inputs",
+                                    div { class: "form-field",
+                                        label { "Bot Token" }
+                                        input {
+                                            r#type: "password",
+                                            placeholder: if telegram_configured() && !clear_telegram() {
+                                                "Kosongkan untuk mempertahankan token"
+                                            } else {
+                                                "123456789:ABCdefGHIjklMNO..."
+                                            },
+                                            value: "{telegram_token}",
+                                            oninput: move |e| {
+                                                clear_telegram.set(false);
+                                                telegram_token.set(e.value());
+                                            },
+                                        }
+                                    }
+                                    div { class: "form-field",
+                                        label { "Chat ID" }
+                                        input {
+                                            r#type: "text",
+                                            placeholder: "-1001234567890 atau ID user",
+                                            value: "{telegram_chat_id}",
+                                            oninput: move |e| {
+                                                clear_telegram.set(false);
+                                                telegram_chat_id.set(e.value());
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Discord
+                            div { class: "webhook-box",
+                                div { class: "webhook-box-head",
+                                    strong { "💬 Discord Webhook" }
+                                    if discord_configured() && !clear_discord() {
+                                        div { class: "webhook-status-right",
+                                            span { class: "badge normal", "Tersimpan ({discord_masked()})" }
+                                            button {
+                                                class: "btn-link-danger",
+                                                onclick: move |_| clear_discord.set(true),
+                                                "Hapus"
+                                            }
+                                        }
+                                    } else if clear_discord() {
+                                        span { class: "badge critical", "Akan dihapus saat simpan" }
+                                    }
+                                }
+                                div { class: "form-field",
+                                    label { "Webhook URL" }
+                                    input {
+                                        r#type: "password",
+                                        placeholder: if discord_configured() && !clear_discord() {
+                                            "Kosongkan untuk mempertahankan URL"
+                                        } else {
+                                            "https://discord.com/api/webhooks/..."
+                                        },
+                                        value: "{discord_url}",
+                                        oninput: move |e| {
+                                            clear_discord.set(false);
+                                            discord_url.set(e.value());
+                                        },
+                                    }
+                                }
+                            }
+
+                            // Slack
+                            div { class: "webhook-box",
+                                div { class: "webhook-box-head",
+                                    strong { "📢 Slack Webhook" }
+                                    if slack_configured() && !clear_slack() {
+                                        div { class: "webhook-status-right",
+                                            span { class: "badge normal", "Tersimpan ({slack_masked()})" }
+                                            button {
+                                                class: "btn-link-danger",
+                                                onclick: move |_| clear_slack.set(true),
+                                                "Hapus"
+                                            }
+                                        }
+                                    } else if clear_slack() {
+                                        span { class: "badge critical", "Akan dihapus saat simpan" }
+                                    }
+                                }
+                                div { class: "form-field",
+                                    label { "Webhook URL" }
+                                    input {
+                                        r#type: "password",
+                                        placeholder: if slack_configured() && !clear_slack() {
+                                            "Kosongkan untuk mempertahankan URL"
+                                        } else {
+                                            "https://hooks.slack.com/services/..."
+                                        },
+                                        value: "{slack_url}",
+                                        oninput: move |e| {
+                                            clear_slack.set(false);
+                                            slack_url.set(e.value());
+                                        },
+                                    }
+                                }
+                            }
+
+                            // Custom JSON Webhook
+                            div { class: "webhook-box",
+                                div { class: "webhook-box-head",
+                                    strong { "🔗 Custom JSON Webhook" }
+                                    if custom_configured() && !clear_custom() {
+                                        div { class: "webhook-status-right",
+                                            span { class: "badge normal", "Tersimpan ({custom_masked()})" }
+                                            button {
+                                                class: "btn-link-danger",
+                                                onclick: move |_| clear_custom.set(true),
+                                                "Hapus"
+                                            }
+                                        }
+                                    } else if clear_custom() {
+                                        span { class: "badge critical", "Akan dihapus saat simpan" }
+                                    }
+                                }
+                                div { class: "form-field",
+                                    label { "Endpoint URL (POST JSON)" }
+                                    input {
+                                        r#type: "password",
+                                        placeholder: if custom_configured() && !clear_custom() {
+                                            "Kosongkan untuk mempertahankan URL"
+                                        } else {
+                                            "https://example.com/api/alert"
+                                        },
+                                        value: "{custom_url}",
+                                        oninput: move |e| {
+                                            clear_custom.set(false);
+                                            custom_url.set(e.value());
+                                        },
+                                    }
+                                }
+                            }
+                        }
+
+                        div { class: "settings-footer",
+                            button {
+                                class: "btn btn-primary",
+                                disabled: saving(),
+                                onclick: submit_config,
+                                if saving() { "Menyimpan..." } else { "💾 Simpan Konfigurasi" }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── Alert History ───────────────────────────────────────────
+            div { class: "history-header",
+                h3 { class: "section-title", "Riwayat Alert ({live_state.history.len()})" }
+                if !live_state.history.is_empty() {
+                    button {
+                        class: "btn-link-muted",
+                        onclick: trigger_clear_history,
+                        "🗑️ Bersihkan Log"
+                    }
+                }
+            }
+
+            if live_state.history.is_empty() {
+                p { class: "metric-detail", "Belum ada riwayat alert. Sistem berjalan normal." }
+            } else {
+                div { class: "alert-history-list",
+                    for ev in live_state.history.iter().take(20) {
+                        div { class: "alert-history-item",
+                            div { class: "alert-history-head",
+                                div { class: "alert-history-title",
+                                    span { class: "badge {ev.severity.css_class()}", "{ev.severity.label()}" }
+                                    strong { "{ev.title}" }
+                                }
+                                span { class: "alert-history-time", "{ev.timestamp}" }
+                            }
+                            p { class: "alert-history-msg", "{ev.message}" }
+                            span { class: "alert-history-delivery", "Status: {ev.delivery_status}" }
+                        }
+                    }
+                }
             }
         }
     }
@@ -349,10 +922,10 @@ fn CoreBar(index: usize, usage: f32) -> Element {
 #[component]
 fn MemoryCard(memory: MemoryMetrics) -> Element {
     let cls = color_class(memory.usage_percent);
-    let used  = gb(memory.used_bytes);
+    let used = gb(memory.used_bytes);
     let avail = gb(memory.available_bytes);
     let total = gb(memory.total_bytes);
-    let sw_used  = gb(memory.swap_used_bytes);
+    let sw_used = gb(memory.swap_used_bytes);
     let sw_total = gb(memory.swap_total_bytes);
     let sw_cls = color_class(memory.swap_usage_percent);
 
@@ -515,4 +1088,3 @@ fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     }
 }
-

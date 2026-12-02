@@ -12,4 +12,18 @@ services:
     environment:
       - PORT=8080
       - IP=0.0.0.0
+      - ALERT_CONFIG_PATH=/app/data/alerts-config.json
+      # Opsional: atur alert & webhook via environment variable
+      # - ALERT_ENABLED=true
+      # - ALERT_CPU_WARNING=70
+      # - ALERT_CPU_CRITICAL=90
+      # - ALERT_MEM_WARNING=75
+      # - ALERT_MEM_CRITICAL=90
+      # - ALERT_TELEGRAM_BOT_TOKEN=
+      # - ALERT_TELEGRAM_CHAT_ID=
+      # - ALERT_DISCORD_WEBHOOK_URL=
+      # - ALERT_SLACK_WEBHOOK_URL=
+      # - ALERT_CUSTOM_WEBHOOK_URL=
+    volumes:
+      - ./data:/app/data
 

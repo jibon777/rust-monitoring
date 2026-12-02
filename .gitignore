@@ -9,3 +9,6 @@ target/
 
 # Environment & temporary
 .env
+
+alerts-config.json
+data/

@@ -22,6 +22,12 @@ Aplikasi real-time system monitoring untuk CPU, RAM, Swap, dan Network berbasis 
   - Server-Side Rendering (SSR) via Axum + Fullstack RPC Server Functions
   - Client-side WebAssembly (WASM) hydration
   - Real-time polling setiap 2 detik
+- **🔔 Alerting & External Webhooks**:
+  - Background monitor di backend Rust (tetap berjalan 24/7 meskipun browser ditutup)
+  - Deteksi **CPU & Memory (RAM)** melewati threshold Warning/Critical (dengan sustained check, cooldown, dan recovery notification)
+  - Notifikasi **Server Start / Stop** ke webhook & **Server Offline Banner** otomatis di dashboard saat koneksi terputus
+  - Mendukung **Telegram Bot**, **Discord Webhook**, **Slack Webhook**, dan **Custom JSON Webhook**
+  - Pengaturan threshold, webhook, tombol **Test Alert**, dan riwayat alert langsung dari dashboard UI
 - **🐳 Docker Ready**:
   - Multi-stage build hemat ukuran (Debian slim runner)
   - Menggunakan `--pid=host` agar membaca metrik fisik host asli
